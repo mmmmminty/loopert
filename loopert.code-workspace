@@ -1,0 +1,12 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"name": "SSH FS - loopert",
+			"uri": "ssh://loopert/"
+		}
+	],
+	"settings": {}
+}

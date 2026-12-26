@@ -1,8 +1,14 @@
-use std::{path::PathBuf, process::{Child, Command, Stdio}};
 use anyhow::{Ok, Result};
 use log::info;
+use std::{
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+};
 
-use crate::{consts::{LOGO, LOGO_DURATION}, media_players::MediaPlayer};
+use crate::{
+    consts::{LOGO, LOGO_DURATION},
+    media_players::MediaPlayer,
+};
 
 impl Mpv {
     pub fn new() -> Self {
@@ -11,7 +17,7 @@ impl Mpv {
 }
 
 pub struct Mpv {
-    child: Option<Child>
+    child: Option<Child>,
 }
 
 impl MediaPlayer for Mpv {
@@ -33,7 +39,7 @@ impl MediaPlayer for Mpv {
             .stdout(Stdio::null())
             .status()?;
 
-         if !status.success() {
+        if !status.success() {
             info!("show_logo: mpv exited with {}", status);
         }
         info!("show_logo: ended");

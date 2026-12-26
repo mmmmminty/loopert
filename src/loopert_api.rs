@@ -1,23 +1,38 @@
 use std::{fs, path::PathBuf, process::Command};
 
 use anyhow::Result;
-use log::{info, trace, warn, error, debug};
+use log::{debug, error, info, trace, warn};
 
-use crate::{consts::*, media_players::MediaPlayer};
+use crate::{consts::*, media_players::MediaPlayer, sync_protocols::SyncProtocol};
 
-pub struct LoopertApi<T: MediaPlayer> {
-    pub(crate) media_player: T
+pub struct LoopertApi {
+    pub(crate) media_player: Option<Box<dyn MediaPlayer>>,
+    pub(crate) sync_protocol: Option<Box<dyn SyncProtocol>>,
+    pub(crate) mode: Option<LoopertMode>,
 }
 
-impl<T: MediaPlayer> LoopertApi<T> {
-    /// Finds the device at the specified `PORT_TAG` provided by `consts.rs`. Will automatically return the largest partition.
+pub enum LoopertMode {
+    Loop,
+    Sync,
+}
+
+impl LoopertApi {
+    pub fn new() -> Self {
+        Self {
+            media_player: None,
+            sync_protocol: None,
+            mode: None,
+        }
+    }
+
+    /// Finds the device at the specified `LOOP_TAG` provided by `consts.rs`. Will automatically return the largest partition.
     fn find_device() -> Option<PathBuf> {
         fn partition_size(dev: &PathBuf) -> Option<u64> {
-            let real = fs::canonicalize(dev).ok()?;            // /dev/sda2
-            let name = real.file_name()?.to_str()?;            // "sda2"
+            let real = fs::canonicalize(dev).ok()?; // /dev/sda2
+            let name = real.file_name()?.to_str()?; // "sda2"
             let s = fs::read_to_string(format!("/sys/class/block/{name}/size")).ok()?;
             trace!("partition_size: size [{s}]");
-            s.trim().parse::<u64>().ok()                       // sectors
+            s.trim().parse::<u64>().ok() // sectors
         }
 
         debug!("find_device: started");
@@ -27,7 +42,7 @@ impl<T: MediaPlayer> LoopertApi<T> {
         if let Ok(rd) = fs::read_dir("/dev/disk/by-path") {
             for entry in rd.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !name.contains(PORT_TAG) {
+                if !name.contains(LOOP_TAG) {
                     continue;
                 }
                 let path = entry.path();
@@ -44,13 +59,9 @@ impl<T: MediaPlayer> LoopertApi<T> {
         parts.sort_by_key(|(size, _)| *size); // largest last
         trace!("find_device: parts: {:?}", parts);
         let mut out: Vec<PathBuf> = parts.into_iter().map(|(_, p)| p).collect();
-        
+
         debug!("find_device: ended");
-        if out.is_empty() {
-            whole
-        } else {
-            out.pop()
-        }
+        if out.is_empty() { whole } else { out.pop() }
     }
 
     /// Finds the first video file in the mount point specified by `consts.rs`. Returns None if no video files are found.
@@ -59,10 +70,7 @@ impl<T: MediaPlayer> LoopertApi<T> {
         let mut videos: Vec<PathBuf> = fs::read_dir(MOUNT_POINT)
             .ok()?
             .flatten()
-            .filter(|e| {
-                // skip hidden files such as macOS "._video.mp4" junk
-                !e.file_name().to_string_lossy().starts_with('.')
-            })
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
             .map(|e| e.path())
             .filter(|p| p.is_file())
             .filter(|p| {
@@ -81,7 +89,7 @@ impl<T: MediaPlayer> LoopertApi<T> {
     }
 
     /// Attempts to mount the device specified by `consts.rs`
-    pub fn mount(&self) -> Result<()> {
+    pub fn mount(&self) -> Result<LoopertMode> {
         info!("mount: started");
         let Some(device) = Self::find_device() else {
             error!("mount: No device found");
@@ -102,17 +110,19 @@ impl<T: MediaPlayer> LoopertApi<T> {
 
         trace!("mount: success");
         info!("mount: ended");
-        Ok(())
+
+        if device.to_str().unwrap().contains(LOOP_TAG) {
+            Ok(LoopertMode::Loop)
+        } else {
+            Ok(LoopertMode::Sync)
+        }
     }
 
     /// Attempts to unmount the device specified by `consts.rs`
     pub fn unmount(&self) -> Result<()> {
         info!("unmount: started");
 
-        let output = Command::new("umount")
-            .arg("-l")
-            .arg(MOUNT_POINT)
-            .output()?;
+        let output = Command::new("umount").arg("-l").arg(MOUNT_POINT).output()?;
 
         if !output.status.success() {
             anyhow::bail!("umount: FAILED {}", String::from_utf8_lossy(&output.stderr));
@@ -126,7 +136,11 @@ impl<T: MediaPlayer> LoopertApi<T> {
     /// Displays the logo specified by `consts.rs` for the duration specified by `consts.rs`
     pub fn display_logo(&mut self) -> Result<()> {
         info!("display_logo: started");
-        self.media_player.display_logo(LOGO_DURATION)?;
+        let media_player = self
+            .media_player
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("display_logo: No media player configured"))?;
+        media_player.display_logo(LOGO_DURATION)?;
         info!("display_logo: ended");
         Ok(())
     }
@@ -134,13 +148,18 @@ impl<T: MediaPlayer> LoopertApi<T> {
     /// Loops the video file found by `find_video_path`.
     pub fn loop_video(&mut self) -> Result<()> {
         info!("loop_video: started");
-        let video_path = Self::find_video_path().ok_or_else(|| anyhow::anyhow!("loop_video: No video file found"))?;
+        let video_path = Self::find_video_path()
+            .ok_or_else(|| anyhow::anyhow!("loop_video: No video file found"))?;
         info!("loop_video: looping video: {}", video_path.display());
 
-        self.media_player.loop_video(video_path)?;
+        let media_player = self
+            .media_player
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("loop_video: No media player configured"))?;
+        media_player.loop_video(video_path)?;
 
-        std::thread::sleep(std::time::Duration::from_secs(30));
-        self.media_player.stop_video()?;
+        std::thread::sleep(std::time::Duration::from_secs(300));
+        media_player.stop_video()?;
 
         info!("loop_video: ended");
         Ok(())
