@@ -1,8 +1,14 @@
 pub const LOOP_TAG: &str = "usb-0:1.3";
 pub const SYNC_TAG: &str = "usb-0:1.1";
 pub const MOUNT_POINT: &str = "/media/loopert";
+pub const MOUNT_RETRIES: u64 = 3;
+pub const MOUNT_POLL_INTERVAL_MS: u64 = 500;
+pub const ERROR_DISPLAY_DELAY_MS: u64 = 3000;
 pub const LOGO: &str = "/media/logo.png";
-pub const LOGO_DURATION: u64 = 3;
+pub const LOGO_ERR_DRIVE: &str = "/media/logo_drive.png";
+pub const LOGO_ERR_VIDEO: &str = "/media/logo_video.png";
+pub const LOGO_ERR_SYNC: &str = "/media/logo_sync.png";
 pub const EXTS: [&str; 4] = ["mp4", "mov", "mkv", "m4v"];
+pub const DEFAULT_PLAYER: &str = "vlc";
 pub const DEFAULT_PLAYER_LOOP: &str = "vlc";
 pub const DEFAULT_PLAYER_SYNC: &str = "mpv";

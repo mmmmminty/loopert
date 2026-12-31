@@ -1,19 +1,33 @@
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs, path::{Path, PathBuf}, process::Command,
+};
 
-use anyhow::Result;
-use log::{debug, error, info, trace, warn};
+use log::{debug, info, trace, warn};
 
-use crate::{consts::*, media_players::MediaPlayer, sync_protocols::SyncProtocol};
+use crate::{
+    consts::*,
+    loopert_errors::{LResult, LoopertError},
+    media_players::MediaPlayer,
+    sync_protocols::SyncProtocol,
+};
 
 pub struct LoopertApi {
     pub(crate) media_player: Option<Box<dyn MediaPlayer>>,
     pub(crate) sync_protocol: Option<Box<dyn SyncProtocol>>,
-    pub(crate) mode: Option<LoopertMode>,
+    pub(crate) drive: Option<DriveId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopertMode {
     Loop,
     Sync,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveId {
+    node: PathBuf, 
+    sectors: u64,
+    mode: LoopertMode,
 }
 
 impl LoopertApi {
@@ -21,52 +35,79 @@ impl LoopertApi {
         Self {
             media_player: None,
             sync_protocol: None,
-            mode: None,
+            drive: None,
         }
     }
 
-    /// Finds the device at the specified `LOOP_TAG` provided by `consts.rs`. Will automatically return the largest partition.
-    fn find_device() -> Option<PathBuf> {
-        fn partition_size(dev: &PathBuf) -> Option<u64> {
-            let real = fs::canonicalize(dev).ok()?; // /dev/sda2
-            let name = real.file_name()?.to_str()?; // "sda2"
-            let s = fs::read_to_string(format!("/sys/class/block/{name}/size")).ok()?;
-            trace!("partition_size: size [{s}]");
-            s.trim().parse::<u64>().ok() // sectors
-        }
+    pub fn probe() -> Option<DriveId> {
+        let (device, mode) = Self::find_device()?;
+        let node = fs::canonicalize(&device).ok()?;
+        let sectors = Self::partition_size(&device)?;
+        Some(DriveId { node, sectors, mode })
+    }
 
-        debug!("find_device: started");
+    /// Size of a partition in 512-byte sectors, read from sysfs.
+    fn partition_size(dev: &Path) -> Option<u64> {
+        let real = fs::canonicalize(dev).ok()?; // e.g. /dev/sda2
+        let name = real.file_name()?.to_str()?; // "sda2"
+        let sectors = fs::read_to_string(format!("/sys/class/block/{name}/size")).ok()?;
+        trace!("partition_size: {name} has {} sectors", sectors.trim());
+        sectors.trim().parse().ok()
+    }
+
+    /// Finds the device on the USB port identified by `tag`.
+    /// Returns the largest partition, or the whole disk if there is no partition table.
+    fn find_on_port(tag: &str) -> Option<PathBuf> {
+        let entries = match fs::read_dir("/dev/disk/by-path") {
+            Ok(rd) => rd,
+            Err(e) => {
+                warn!("find_on_port: cannot read /dev/disk/by-path: {e}");
+                return None;
+            }
+        };
+
         let mut parts: Vec<(u64, PathBuf)> = Vec::new();
         let mut whole: Option<PathBuf> = None;
 
-        if let Ok(rd) = fs::read_dir("/dev/disk/by-path") {
-            for entry in rd.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !name.contains(LOOP_TAG) {
-                    continue;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.contains(tag) {
+                continue;
+            }
+            let path = entry.path();
+            if name.contains("-part") {
+                match Self::partition_size(&path) {
+                    Some(size) => parts.push((size, path)),
+                    None => warn!("find_on_port: cannot read size of {}", path.display()),
                 }
-                let path = entry.path();
-                if name.contains("-part") {
-                    if let Some(sz) = partition_size(&path) {
-                        parts.push((sz, path));
-                    }
-                } else {
-                    whole = Some(path); // no partition table
-                }
+            } else {
+                whole = Some(path); // no partition table
             }
         }
 
-        parts.sort_by_key(|(size, _)| *size); // largest last
-        trace!("find_device: parts: {:?}", parts);
-        let mut out: Vec<PathBuf> = parts.into_iter().map(|(_, p)| p).collect();
-
-        debug!("find_device: ended");
-        if out.is_empty() { whole } else { out.pop() }
+        trace!("find_on_port: tag {tag}, partitions {parts:?}, whole disk {whole:?}");
+        parts
+            .into_iter()
+            .max_by_key(|(size, _)| *size)
+            .map(|(_, path)| path)
+            .or(whole)
     }
 
-    /// Finds the first video file in the mount point specified by `consts.rs`. Returns None if no video files are found.
+    /// Finds a drive on either port. The mode comes from the port it was found on.
+    /// If both ports are occupied, the sync port wins.
+    fn find_device() -> Option<(PathBuf, LoopertMode)> {
+        for (tag, mode) in [(SYNC_TAG, LoopertMode::Sync), (LOOP_TAG, LoopertMode::Loop)] {
+            if let Some(device) = Self::find_on_port(tag) {
+                debug!("find_device: found {} on the {mode:?} port", device.display());
+                return Some((device, mode));
+            }
+        }
+        trace!("find_device: no device on any port");
+        None
+    }
+
+    /// Finds the first video file in `MOUNT_POINT`, alphabetically.
     fn find_video_path() -> Option<PathBuf> {
-        debug!("find_video_path: started");
         let mut videos: Vec<PathBuf> = fs::read_dir(MOUNT_POINT)
             .ok()?
             .flatten()
@@ -81,23 +122,23 @@ impl LoopertApi {
             })
             .collect();
 
-        trace!("find_video_path: videos: {:?}", videos);
-        videos.sort(); // alphabetical, just play the first one
+        videos.sort();
+        trace!("find_video_path: candidates {videos:?}");
 
-        debug!("find_video_path: ended");
-        videos.into_iter().next()
+        let video = videos.into_iter().next();
+        if let Some(v) = &video {
+            debug!("find_video_path: selected {}", v.display());
+        }
+        video
     }
 
-    /// Attempts to mount the device specified by `consts.rs`
-    pub fn mount(&self) -> Result<LoopertMode> {
-        info!("mount: started");
-        let Some(device) = Self::find_device() else {
-            error!("mount: No device found");
-            return Err(anyhow::anyhow!("mount: No device found"));
-        };
+    /// Mounts the drive found on either USB port, read-only.
+    pub fn mount(&mut self) -> LResult<LoopertMode> {
+        let (device, mode) = Self::find_device().ok_or(LoopertError::NoDevice)?;
 
-        // e.g.
-        // mount -o ro,noatime,nodev,nosuid,noexec platform-fd500000.pcie-pci-0000:01:00.0-usbv2-0:1.3:1.0-scsi-0:0:0:0-part1 /media/loopert
+        debug!("mount: mounting {} at {MOUNT_POINT}", device.display());
+        fs::create_dir_all(MOUNT_POINT)?;
+
         let output = Command::new("mount")
             .args(["-o", "ro,noatime,nodev,nosuid,noexec"])
             .arg(&device)
@@ -105,63 +146,100 @@ impl LoopertApi {
             .output()?;
 
         if !output.status.success() {
-            anyhow::bail!("mount: FAILED {}", String::from_utf8_lossy(&output.stderr));
+            return Err(LoopertError::MountFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
         }
 
-        trace!("mount: success");
-        info!("mount: ended");
+        info!("mount: mounted {} ({mode:?} mode)", device.display());
 
-        if device.to_str().unwrap().contains(LOOP_TAG) {
-            Ok(LoopertMode::Loop)
-        } else {
-            Ok(LoopertMode::Sync)
-        }
+        let sectors = Self::partition_size(device.as_path()).unwrap();
+        self.drive = Some(DriveId {
+            node: device,
+            sectors,
+            mode,
+        });
+
+        Ok(mode)
     }
 
-    /// Attempts to unmount the device specified by `consts.rs`
-    pub fn unmount(&self) -> Result<()> {
-        info!("unmount: started");
+    /// Lazily unmounts `MOUNT_POINT`, so it also works after the drive was pulled.
+    pub fn unmount(&mut self) -> LResult<()> {
+        debug!("unmount: unmounting {MOUNT_POINT}");
 
         let output = Command::new("umount").arg("-l").arg(MOUNT_POINT).output()?;
 
         if !output.status.success() {
-            anyhow::bail!("umount: FAILED {}", String::from_utf8_lossy(&output.stderr));
+            return Err(LoopertError::UnmountFailed(
+                String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            ));
         }
 
-        trace!("unmount: success");
-        info!("unmount: ended");
+        self.drive = None;
+
+        info!("unmount: unmounted {MOUNT_POINT}");
         Ok(())
     }
 
-    /// Displays the logo specified by `consts.rs` for the duration specified by `consts.rs`
-    pub fn display_logo(&mut self) -> Result<()> {
-        info!("display_logo: started");
-        let media_player = self
-            .media_player
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("display_logo: No media player configured"))?;
-        media_player.display_logo(LOGO_DURATION)?;
-        info!("display_logo: ended");
+    /// Shows the logo until something replaces it.
+    pub fn display_logo(&mut self) -> LResult<()> {
+        let player = self.media_player.as_mut().ok_or(LoopertError::NoPlayer)?;
+
+        debug!("display_logo: showing logo until replacement");
+        player.hold_logo()?;
+
+        info!("display_logo: logo shown");
         Ok(())
     }
 
-    /// Loops the video file found by `find_video_path`.
-    pub fn loop_video(&mut self) -> Result<()> {
-        info!("loop_video: started");
-        let video_path = Self::find_video_path()
-            .ok_or_else(|| anyhow::anyhow!("loop_video: No video file found"))?;
-        info!("loop_video: looping video: {}", video_path.display());
+    pub fn display_error(&mut self, error: LoopertError) -> LResult<()> {
+        let path = match error {
+            LoopertError::NoDevice => LOGO_ERR_DRIVE,
+            LoopertError::MountFailed(_) => LOGO_ERR_DRIVE,
+            LoopertError::UnmountFailed(_) => LOGO_ERR_DRIVE,
+            LoopertError::NoVideo => LOGO_ERR_VIDEO,
+            LoopertError::NoPlayer => LOGO,
+            LoopertError::Io(_) => LOGO_ERR_DRIVE,
+            LoopertError::Other(_) => LOGO,
+        };
 
-        let media_player = self
-            .media_player
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("loop_video: No media player configured"))?;
-        media_player.loop_video(video_path)?;
+        let player = self.media_player.as_mut().ok_or(LoopertError::NoPlayer)?;
+        player.hold_image(path.into())?;
 
-        std::thread::sleep(std::time::Duration::from_secs(300));
-        media_player.stop_video()?;
-
-        info!("loop_video: ended");
         Ok(())
+    }
+
+    /// Starts looping the first video on the drive, or whatever is provided. Returns once playback has started.
+    pub fn loop_video(&mut self, path: Option<PathBuf>) -> LResult<()> {
+        let video_path = match path {
+            Some(p) => p,
+            None => Self::find_video_path().ok_or(LoopertError::NoVideo)?
+        };
+
+        let player = self.media_player.as_mut().ok_or(LoopertError::NoPlayer)?;
+
+        debug!("loop_video: starting {}", video_path.display());
+        player.loop_video(video_path.clone())?;
+
+        info!("loop_video: looping {}", video_path.display());
+        Ok(())
+    }
+
+    /// Stops playback. Call this before `unmount`.
+    pub fn stop_player(&mut self) -> LResult<()> {
+        let player = self.media_player.as_mut().ok_or(LoopertError::NoPlayer)?;
+
+        debug!("stop_video: stopping playback");
+        player.stop_player()?;
+
+        info!("stop_video: playback stopped");
+        Ok(())
+    }
+
+    pub fn player_alive(&mut self) -> bool {
+        self.media_player
+            .as_mut()
+            .map(|p| p.is_alive())
+            .unwrap_or(false)
     }
 }

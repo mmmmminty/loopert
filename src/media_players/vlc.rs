@@ -5,7 +5,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use crate::{consts::LOGO, media_players::MediaPlayer};
+use crate::media_players::MediaPlayer;
 
 // Because for some reason VLC won't run as root. All commands to `cvlc` must be run through this.
 const VLC_USER: &str = "loopert";
@@ -37,20 +37,6 @@ pub struct Vlc {
 }
 
 impl MediaPlayer for Vlc {
-    fn display_logo(&mut self, secs: u64) -> Result<()> {
-        let status = Self::vlc_cmd()
-            .arg("--play-and-exit")
-            .arg(format!("--image-duration={secs}"))
-            .arg(LOGO)
-            .status()?;
-
-        if !status.success() {
-            info!("show_logo: vlc exited with {}", status);
-        }
-        info!("show_logo: ended");
-        Ok(())
-    }
-
     fn loop_video(&mut self, path: PathBuf) -> Result<()> {
         // Kill the previous player just in casse.
         if let Some(mut old) = self.child.take() {
@@ -70,12 +56,33 @@ impl MediaPlayer for Vlc {
     }
 
     /// Kills vlc and waits for it to exit, so the files are released before unmounting.
-    fn stop_video(&mut self) -> Result<()> {
+    fn stop_player(&mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        info!("stop_video: vlc stopped");
+        info!("stop_player: vlc stopped");
         Ok(())
+    }
+    
+    fn hold_image(&mut self, path: PathBuf) -> Result<()> {
+        self.stop_player()?;
+
+        let child = Self::vlc_cmd()
+            .arg("--image-duration=-1")
+            .arg(&path)
+            .stderr(Stdio::inherit())
+            .spawn()?;
+
+        self.child = Some(child);
+        info!("hold_image: holding image at path {}", path.to_str().unwrap());
+        Ok(())
+    }
+    
+    fn is_alive(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(c) => c.try_wait().is_ok_and(|result| result.is_none()),
+            None => false,
+        }
     }
 }
